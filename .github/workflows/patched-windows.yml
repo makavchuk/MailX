@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["core/src/net/mod.rs", "core/src/ews/http.rs"]
 permissions:
   contents: read
 jobs:
