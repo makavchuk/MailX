@@ -174,6 +174,12 @@ pub(crate) enum TlsFallbackStep {
     /// Server shared no compatible TLS parameters or handshake signature
     /// support with rustls; retry once on `Platform`.
     RetryOnPlatform,
+    /// Server closed the connection before the TLS handshake finished while
+    /// rustls offered it its cipher suites. Some Exchange IMAP/EWS servers do
+    /// this instead of sending `handshake_failure` when they share no cipher
+    /// suite with rustls (CBC-only servers); retry once on `Platform`.
+    /// Not reported as a TLS configuration problem (`is_tls_incompatible`).
+    RetryOnPlatformAfterClose,
     /// Unpinned `Platform` handshake failed; probe the presented certificate
     /// once without returning an open stream or sending credentials.
     InspectPlatformCertificate,
@@ -187,6 +193,9 @@ impl NetError {
         match self {
             Self::Tls(reason) if reason == TLS_INCOMPATIBLE => {
                 Some(TlsFallbackStep::RetryOnPlatform)
+            }
+            Self::Connect(reason) if reason == TLS_TRANSPORT_CLOSED => {
+                Some(TlsFallbackStep::RetryOnPlatformAfterClose)
             }
             Self::Tls(reason) if reason == PLATFORM_TLS_UNPINNED_FAILED => {
                 Some(TlsFallbackStep::InspectPlatformCertificate)
@@ -498,6 +507,26 @@ pub(crate) async fn upgrade_mail_tls_with_peer_certificate(
     Ok((Box::new(stream), certificate))
 }
 
+/// Same as [`upgrade_mail_tls_with_peer_certificate`] with the TLS stack chosen
+/// by `with_tls_fallback`, so an Exchange server that shares no cipher suite
+/// with rustls (CBC-only) can complete the handshake on the platform stack.
+pub(crate) async fn upgrade_mail_tls_with_peer_certificate_on(
+    stream: BoxedStream,
+    host: &str,
+    stack: TlsStack,
+    pin: Option<CertificatePin>,
+) -> Result<(BoxedStream, Vec<u8>), NetError> {
+    match stack {
+        TlsStack::Rustls => upgrade_mail_tls_with_peer_certificate(stream, host, pin).await,
+        TlsStack::Platform => {
+            platform_handshake_with_peer_certificate(stream, host, pin).await
+        }
+        TlsStack::PlatformInspectCertificate => {
+            Err(platform_inspect_certificate(stream, host).await)
+        }
+    }
+}
+
 fn peer_certificate(
     stream: &tokio_rustls::client::TlsStream<BoxedStream>,
 ) -> Result<Vec<u8>, NetError> {
@@ -620,7 +649,13 @@ where
             }
             Err(error)
                 if known.is_none()
-                    && step(&error) == Some(TlsFallbackStep::RetryOnPlatform)
+                    && matches!(
+                        step(&error),
+                        Some(
+                            TlsFallbackStep::RetryOnPlatform
+                                | TlsFallbackStep::RetryOnPlatformAfterClose
+                        )
+                    )
                     && learned_stack(&key) != Some(TlsStack::Rustls) =>
             {
                 match attempt(TlsStack::Platform).await {
@@ -779,6 +814,48 @@ async fn platform_handshake(
         }
     }
     Ok(Box::new(stream))
+}
+
+/// Platform TLS handshake that also returns the leaf certificate DER for NTLM
+/// channel binding. Mirrors [`platform_handshake`], pin verification included.
+async fn platform_handshake_with_peer_certificate(
+    stream: BoxedStream,
+    host: &str,
+    pin: Option<CertificatePin>,
+) -> Result<(BoxedStream, Vec<u8>), NetError> {
+    let connector = platform_tls_connector(pin.is_some())?;
+    let handshake = connector.connect(host, stream);
+    let tls_stream = timeout(CONNECT_TIMEOUT, handshake)
+        .await
+        .map_err(|_| NetError::Timeout)?
+        .map_err(|_| {
+            if pin.is_none() {
+                NetError::Tls(PLATFORM_TLS_UNPINNED_FAILED.into())
+            } else {
+                tls_handshake_error_message()
+            }
+        })?;
+    let presented = tls_stream
+        .get_ref()
+        .peer_certificate()
+        .ok()
+        .flatten()
+        .and_then(|certificate| certificate.to_der().ok());
+    let Some(der) = presented else {
+        return Err(tls_handshake_error_message());
+    };
+    if let Some(pin) = pin
+        && CertificatePin::of(&der) != pin
+    {
+        let verifier = platform_verifier().ok();
+        return Err(
+            match certificate::describe_platform_rejected(&der, host, verifier.as_deref(), false) {
+                Some(details) => NetError::Certificate(Box::new(details)),
+                None => tls_handshake_error_message(),
+            },
+        );
+    }
+    Ok((Box::new(tls_stream), der))
 }
 
 /// Performs an unverified TLS 1.2+ platform handshake solely to read the leaf
@@ -1035,6 +1112,22 @@ mod tests {
             "{:?}",
             result.err()
         );
+    }
+
+    /// A CBC-only Exchange/IMAP server may close the handshake instead of
+    /// sending `handshake_failure`: that still retries once on the platform
+    /// stack, without being reported as a TLS configuration error.
+    #[tokio::test]
+    async fn peer_closing_handshake_retries_once_on_platform() {
+        let closed = NetError::Connect(TLS_TRANSPORT_CLOSED.into());
+        assert_eq!(
+            closed.tls_fallback_step(),
+            Some(TlsFallbackStep::RetryOnPlatformAfterClose)
+        );
+        assert!(!closed.is_tls_incompatible());
+        let (result, tried) = fallback("close.example.test", Err(closed), Ok(())).await;
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(tried, vec![TlsStack::Rustls, TlsStack::Platform]);
     }
 
     /// Runs `with_tls_fallback` with scripted per-stack results and returns

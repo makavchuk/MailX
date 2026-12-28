@@ -67,31 +67,54 @@ impl Connection {
         password: &SecretValue,
     ) -> Result<Self, EwsError> {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let stream = net::connect(route, endpoint.host(), endpoint.port())
-                .await
-                .map_err(EwsError::Net)?;
-            // Plain HTTP was explicitly chosen; NTLM then has no TLS channel
-            // to bind to, so the binding is empty.
-            let (stream, channel_binding) = if endpoint.secure() {
-                let (stream, certificate) = net::upgrade_mail_tls_with_peer_certificate(
-                    stream,
-                    endpoint.host(),
-                    endpoint.trusted_certificate.clone(),
-                )
-                .await
-                .map_err(EwsError::Net)?;
-                (stream, channel_binding(&certificate)?)
-            } else {
-                (stream, Vec::new())
-            };
-            let mut connection = Self::with_stream(stream, endpoint).await?;
-            connection
-                .authenticate(username, password, &channel_binding)
-                .await?;
-            Ok(connection)
+            // A CBC-only Exchange server shares no cipher suite with rustls and
+            // closes the handshake; retry once on the platform TLS stack, the
+            // same rule IMAP and SMTP use (see net::with_tls_fallback).
+            net::with_tls_fallback(
+                endpoint.host(),
+                endpoint.port(),
+                |stack| Self::connect_on(route, endpoint, username, password, stack),
+                |error| match error {
+                    EwsError::Net(error) => error.tls_fallback_step(),
+                    _ => None,
+                },
+            )
+            .await
         })
         .await
         .map_err(|_| EwsError::Timeout)?
+    }
+
+    async fn connect_on(
+        route: &NetRoute,
+        endpoint: &Endpoint,
+        username: &str,
+        password: &SecretValue,
+        stack: net::TlsStack,
+    ) -> Result<Self, EwsError> {
+        let stream = net::connect(route, endpoint.host(), endpoint.port())
+            .await
+            .map_err(EwsError::Net)?;
+        // Plain HTTP was explicitly chosen; NTLM then has no TLS channel
+        // to bind to, so the binding is empty.
+        let (stream, channel_binding) = if endpoint.secure() {
+            let (stream, certificate) = net::upgrade_mail_tls_with_peer_certificate_on(
+                stream,
+                endpoint.host(),
+                stack,
+                endpoint.trusted_certificate.clone(),
+            )
+            .await
+            .map_err(EwsError::Net)?;
+            (stream, channel_binding(&certificate)?)
+        } else {
+            (stream, Vec::new())
+        };
+        let mut connection = Self::with_stream(stream, endpoint).await?;
+        connection
+            .authenticate(username, password, &channel_binding)
+            .await?;
+        Ok(connection)
     }
 
     pub(super) async fn with_stream(
