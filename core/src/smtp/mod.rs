@@ -28,6 +28,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use sspi::{
+    AuthIdentity, AuthIdentityBuffers, BufferType, ClientRequestFlags, CredentialUse,
+    DataRepresentation, Ntlm, SecurityBuffer, Sspi, SspiImpl, Username, ntlm::NtlmConfig,
+};
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
@@ -666,9 +670,87 @@ async fn authenticate(
             .await
             .map_err(io_outcome)?;
         done(reply)
+    } else if supports("NTLM") {
+        // Self-hosted Exchange commonly offers only NTLM on submission, so
+        // SASL PLAIN/LOGIN are unavailable. NTLM over the established session
+        // (TLS when configured); no channel binding is sent on SMTP.
+        let username = Username::parse(&login.username)
+            .map_err(|_| permanent(FailureReason::AuthUnavailable))?;
+        let identity = AuthIdentity {
+            username,
+            password: password.to_owned().into(),
+        };
+        let mut ntlm = Ntlm::with_config(NtlmConfig::new(String::new()));
+        let mut credentials = ntlm
+            .acquire_credentials_handle()
+            .with_credential_use(CredentialUse::Outbound)
+            .with_auth_data(&identity)
+            .execute(&mut ntlm)
+            .map_err(|_| permanent(FailureReason::AuthRejected))?
+            .credentials_handle;
+        let type1 = ntlm_smtp_step(&mut ntlm, &mut credentials, None, &login.host)
+            .map_err(|_| permanent(FailureReason::AuthRejected))?;
+        let reply = conn
+            .command(&format!("AUTH NTLM {}", STANDARD.encode(&type1)), budget)
+            .await
+            .map_err(io_outcome)?;
+        if reply.code != 334 {
+            return done(reply);
+        }
+        let challenge = reply
+            .lines
+            .first()
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim();
+        let type2 = STANDARD
+            .decode(challenge)
+            .map_err(|_| permanent(FailureReason::AuthRejected))?;
+        if type2.len() < 48
+            || &type2[..8] != b"NTLMSSP\0"
+            || type2[8..12] != 2u32.to_le_bytes()
+        {
+            return Err(unexpected(&reply, login));
+        }
+        let type3 = ntlm_smtp_step(&mut ntlm, &mut credentials, Some(type2), &login.host)
+            .map_err(|_| permanent(FailureReason::AuthRejected))?;
+        let reply = conn
+            .command(&STANDARD.encode(&type3), budget)
+            .await
+            .map_err(io_outcome)?;
+        done(reply)
     } else {
         Err(permanent(FailureReason::AuthUnavailable))
     }
+}
+
+fn ntlm_smtp_step(
+    ntlm: &mut Ntlm,
+    credentials: &mut Option<AuthIdentityBuffers>,
+    token: Option<Vec<u8>>,
+    host: &str,
+) -> Result<Vec<u8>, ()> {
+    let mut output = [SecurityBuffer::new(Vec::new(), BufferType::Token)];
+    let mut input = token.map(|token| [SecurityBuffer::new(token, BufferType::Token)]);
+    let target = format!("SMTP/{host}");
+    let builder = ntlm
+        .initialize_security_context()
+        .with_credentials_handle(credentials)
+        .with_context_requirements(ClientRequestFlags::ALLOCATE_MEMORY)
+        .with_target_data_representation(DataRepresentation::Native)
+        .with_target_name(&target)
+        .with_output(&mut output);
+    let result = if let Some(input) = &mut input {
+        let mut builder = builder.with_input(input);
+        ntlm.initialize_security_context_impl(&mut builder)
+            .and_then(|mut result| result.resolve_to_result())
+    } else {
+        let mut builder = builder;
+        ntlm.initialize_security_context_impl(&mut builder)
+            .and_then(|mut result| result.resolve_to_result())
+    };
+    result.map_err(|_| ())?;
+    Ok(std::mem::take(&mut output[0].buffer))
 }
 
 /// A diagnostic authenticates and quits without constructing an envelope or

@@ -746,6 +746,25 @@ async fn verification_authenticates_and_quits_without_any_delivery_commands() {
     }
 }
 
+/// Live check against the real Exchange submission server (NTLM-only):
+/// MX_SMTP_NTLM_PW=... cargo test -p mailx-core --lib live_ntlm_smtp_auth -- --ignored
+#[tokio::test]
+#[ignore]
+async fn live_ntlm_smtp_auth() {
+    let password = std::env::var("MX_SMTP_NTLM_PW").expect("MX_SMTP_NTLM_PW");
+    let login = SmtpLogin {
+        host: "10.1.1.25".into(),
+        port: 25,
+        tls: TlsMode::Plaintext,
+        username: "l.makavchuk".into(),
+        credential: crate::imap::ProtocolCredential::Password(SecretValue::new(password)),
+        trusted_certificate: None,
+    };
+    verify_connection(&NetRoute::default(), &login, &Timeouts::default(), &TlsSource::Platform)
+        .await
+        .expect("NTLM SMTP auth");
+}
+
 // Size verdicts and the advertised SIZE (sending.md section 16.4)
 
 #[test]
@@ -1072,8 +1091,10 @@ async fn a_connection_closed_during_the_tls_handshake_is_a_transient_connection_
             (true, FailureReason::Connect),
             "{proxied}"
         );
-        // Not a negotiation failure: no retry on the platform stack.
-        assert_eq!(*connections.lock().unwrap(), 1, "{proxied}");
+        // Retried once on the platform stack (a CBC-only Exchange server also
+        // closes the handshake instead of sending `handshake_failure`); the
+        // outcome still reports a transient connection failure, not TLS config.
+        assert_eq!(*connections.lock().unwrap(), 2, "{proxied}");
         assert!(!saw(&seen, "HOOK"));
     }
 }
